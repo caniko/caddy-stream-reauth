@@ -1,19 +1,19 @@
 # caddy-stream-reauth
 
-A small Caddy v2 handler that closes a proxied WebSocket connection when its
-user's authorization is revoked.
+A small Caddy v2 handler that closes proxied WebSockets when their users'
+authorization is revoked.
 
 ## Why
 
 Caddy's [`forward_auth`](https://caddyserver.com/docs/caddyfile/directives/forward_auth)
-runs **once, at request time**. Once `reverse_proxy` upgrades a connection
-(hijacks it), the stream is no longer a request: it can live for hours after
-the session that opened it was revoked, logged out, or disabled. Adding another
-request-time check does not help, because there is no second request.
+runs **once, at request time**. After `reverse_proxy` upgrades a connection
+(hijacks it), the stream is no longer a request. It can outlast the session
+that opened it by hours, even after revocation, logout, or disablement.
+Another request-time check cannot help: there is no second request.
 
 `stream_reauth` sits in front of `reverse_proxy`, keeps the hijacked
-`net.Conn`, and polls the same auth endpoint while the stream is open. When
-the endpoint answers 3xx/4xx, the connection is closed.
+`net.Conn`, and polls the same auth endpoint while the stream is open. It
+closes the connection on 3xx/4xx.
 
 ## Behaviour
 
@@ -27,7 +27,7 @@ are wrapped; everything else passes through unchanged.
 | `5xx` | keep the stream open and log at warn |
 | timeout / transport error | keep the stream open and log at warn |
 
-The check sends `GET <uri>` with the configured copied headers plus
+Each check sends `GET <uri>` with the configured copied headers plus
 `X-Forwarded-Method`, `X-Forwarded-Uri`, `X-Forwarded-Host`,
 `X-Forwarded-Proto`, and `X-Forwarded-For`. Redirects are not followed, and
 header values are never logged.
@@ -48,8 +48,8 @@ closing the connections; `reverse_proxy` keeps ownership of stream shutdown.
 
 ### Caddyfile
 
-Use a `route` block so the handler runs before `reverse_proxy` without any
-global ordering:
+Use a `route` block to run the handler before `reverse_proxy` without global
+ordering:
 
 ```caddyfile
 app.example.com {
@@ -119,13 +119,13 @@ Outside a `route` block the directive needs an explicit order:
 
 ## Build
 
-With xcaddy, pinning the same Caddy version the module was built against:
+With xcaddy, pin the Caddy version this module was built against:
 
 ```sh
 xcaddy build v2.11.7 --with github.com/caniko/caddy-stream-reauth
 ```
 
-For local development, point the module at the checkout:
+For local development, use the local module checkout:
 
 ```sh
 xcaddy build v2.11.7 --with github.com/caniko/caddy-stream-reauth=.
@@ -140,7 +140,7 @@ caddy.withPlugins {
 }
 ```
 
-Then check that it is registered:
+Then check that the built Caddy binary lists the module:
 
 ```sh
 ./caddy list-modules | grep stream_reauth
@@ -153,9 +153,8 @@ Then check that it is registered:
   `reverse_proxy` reads their client side from the request body, so the
   handler closes that body instead. Caddy's HTTP/3 server always advertises
   extended CONNECT.
-- Only WebSockets are watched. Other long-lived responses (SSE, long
-  polling) end on their own and are re-checked by forward_auth on the next
-  request.
+- The handler watches only WebSockets. Other long-lived responses (SSE, long
+  polling) end on their own; forward_auth checks again on the next request.
 - The auth endpoint must tolerate being polled once per interval per open
   stream. Keep `interval` sensible for the number of streams you expect.
 
