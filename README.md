@@ -11,23 +11,22 @@ runs **once, at request time**. After `reverse_proxy` upgrades a connection
 that opened it by hours, even after revocation, logout, or disablement.
 Another request-time check cannot help: there is no second request.
 
-`stream_reauth` sits in front of `reverse_proxy`, keeps the hijacked
-`net.Conn`, and polls the same auth endpoint while the stream is open. It
-closes the connection on 3xx/4xx.
+`stream_reauth` runs before `reverse_proxy` and polls the same auth endpoint
+while the stream is open. It closes the WebSocket stream on a `3xx` or `4xx`
+response returned by the HTTP client.
 
 ## Behaviour
 
-Only WebSocket requests are wrapped: HTTP/1.1 requests with both a
-`Connection: upgrade` token and `Upgrade: websocket`, plus HTTP/2 and HTTP/3
-extended CONNECT WebSocket requests (RFC 8441/9220). Everything else passes
-through unchanged.
+The handler wraps requests with both a `Connection: upgrade` token and
+`Upgrade: websocket`, plus HTTP/2 and HTTP/3 extended CONNECT WebSocket requests
+(RFC 8441/9220). Everything else passes through unchanged.
 
 | Auth endpoint result | Action |
 | --- | --- |
-| `2xx` | keep the stream open |
-| `3xx`, `4xx` | close the connection and log at info |
-| `5xx` | keep the stream open and log at warn |
-| timeout / transport error before receiving a response status | keep the stream open and log at warn |
+| `2xx` response returned by the HTTP client | keep the stream open |
+| `3xx`, `4xx` response returned by the HTTP client | close the WebSocket stream and log at info |
+| `5xx` response returned by the HTTP client | keep the stream open and log at warn |
+| HTTP client returns an error (timeout, transport error, or invalid redirect `Location`) | keep the stream open and log the error at warn |
 
 Each check sends `GET <uri>` with the configured copied headers plus
 `X-Forwarded-Method`, `X-Forwarded-Uri`, `X-Forwarded-Host`,
@@ -35,7 +34,7 @@ Each check sends `GET <uri>` with the configured copied headers plus
 `stream_reauth` derives these directly from the incoming request rather than
 preserving forwarding values from trusted proxies, so an auth gateway behind a
 proxy can see different client IP, scheme, or host values on later polls).
-Redirects are not followed, and header values are never logged.
+Redirects are not followed. The handler does not log copied request headers.
 
 The first close—whether from the reauth check or `reverse_proxy` itself—signals
 the per-connection watcher goroutine to stop (the underlying connection may
