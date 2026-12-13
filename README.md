@@ -1,41 +1,46 @@
 # caddy-stream-reauth
 
-A small Caddy v2 handler that closes a proxied WebSocket connection when its
-user's authorization is revoked.
+A small Caddy v2 handler that closes proxied WebSockets when their users'
+authorization is revoked.
 
 ## Why
 
 Caddy's [`forward_auth`](https://caddyserver.com/docs/caddyfile/directives/forward_auth)
-runs **once, at request time**. Once `reverse_proxy` upgrades a connection
-(hijacks it), the stream is no longer a request: it can live for hours after
-the session that opened it was revoked, logged out, or disabled. Adding another
-request-time check does not help, because there is no second request.
+runs **once, at request time**. After `reverse_proxy` upgrades a connection
+(hijacks it), the stream is no longer a request. It can outlast the session
+that opened it by hours, even after revocation, logout, or disablement.
+Another request-time check cannot help: there is no second request.
 
-`stream_reauth` sits in front of `reverse_proxy`, keeps the hijacked
-`net.Conn`, and polls the same auth endpoint while the stream is open. When
-the endpoint answers 3xx/4xx, the connection is closed.
+`stream_reauth` runs before `reverse_proxy` and polls the same auth endpoint
+while the stream is open. It closes the WebSocket stream on a `3xx` or `4xx`
+response returned by the HTTP client.
 
 ## Behaviour
 
-Only requests with a `Connection: upgrade` token **and** an `Upgrade` header
-are wrapped; everything else passes through unchanged.
+The handler wraps requests with both a `Connection: upgrade` token and
+`Upgrade: websocket`, plus HTTP/2 and HTTP/3 extended CONNECT WebSocket requests
+(RFC 8441/9220). Everything else passes through unchanged.
 
 | Auth endpoint result | Action |
 | --- | --- |
-| `2xx` | keep the stream open |
-| `3xx`, `4xx` | close the connection and log at info |
-| `5xx` | keep the stream open and log at warn |
-| timeout / transport error | keep the stream open and log at warn |
+| `2xx` response returned by the HTTP client | keep the stream open |
+| `3xx`, `4xx` response returned by the HTTP client | close the WebSocket stream and log at info |
+| `5xx` response returned by the HTTP client | keep the stream open and log at warn |
+| HTTP client returns an error (timeout, transport error, or invalid redirect `Location`) | keep the stream open and log the error at warn |
 
-The check sends `GET <uri>` with the configured copied headers plus
+Each check sends `GET <uri>` with the configured copied headers plus
 `X-Forwarded-Method`, `X-Forwarded-Uri`, `X-Forwarded-Host`,
-`X-Forwarded-Proto`, and `X-Forwarded-For`. Redirects are not followed, and
-header values are never logged.
+`X-Forwarded-Proto`, and `X-Forwarded-For` (unlike `forward_auth`,
+`stream_reauth` derives these directly from the incoming request rather than
+preserving forwarding values from trusted proxies, so an auth gateway behind a
+proxy can see different client IP, scheme, or host values on later polls).
+Redirects are not followed. The handler does not log copied request headers.
 
-The connection is closed exactly once, from whichever side closes it first:
-the reauth check or `reverse_proxy` itself. Either way the per-connection
-goroutine exits. On config reload, `Cleanup()` stops the checks without
-closing the connections; `reverse_proxy` keeps ownership of stream shutdown.
+The first close—whether from the reauth check or `reverse_proxy` itself—signals
+the per-connection watcher goroutine to stop (the underlying connection may
+still receive more than one `Close` call). On config reload, `Cleanup()` stops
+the checks without closing the connections; `reverse_proxy` keeps ownership of
+stream shutdown.
 
 ## Configuration
 
@@ -48,8 +53,8 @@ closing the connections; `reverse_proxy` keeps ownership of stream shutdown.
 
 ### Caddyfile
 
-Use a `route` block so the handler runs before `reverse_proxy` without any
-global ordering:
+Use a `route` block to run the handler before `reverse_proxy` without global
+ordering:
 
 ```caddyfile
 app.example.com {
@@ -60,7 +65,6 @@ app.example.com {
 	route /ws* {
 		forward_auth 10.0.0.2:8032 {
 			uri /_circle/auth
-			copy_headers Cookie Authorization
 		}
 
 		stream_reauth {
@@ -85,6 +89,11 @@ Outside a `route` block the directive needs an explicit order:
 ```
 
 ### JSON
+
+Route fragment for a listening HTTP server (configure `listen` on `srv0` and
+keep a request-time authorization handler before `stream_reauth`, since
+`stream_reauth` does not gate the initial handshake and runs its first poll
+after one `interval`):
 
 ```json
 {
@@ -119,13 +128,13 @@ Outside a `route` block the directive needs an explicit order:
 
 ## Build
 
-With xcaddy, pinning the same Caddy version the module was built against:
+With xcaddy, pin the Caddy version this module was built against:
 
 ```sh
 xcaddy build v2.11.7 --with github.com/caniko/caddy-stream-reauth
 ```
 
-For local development, point the module at the checkout:
+For local development, use the local module checkout:
 
 ```sh
 xcaddy build v2.11.7 --with github.com/caniko/caddy-stream-reauth=.
@@ -140,7 +149,8 @@ caddy.withPlugins {
 }
 ```
 
-Then check that it is registered:
+Then check that the built xcaddy binary lists the module (for Nix builds, run
+`bin/caddy` from the built package instead):
 
 ```sh
 ./caddy list-modules | grep stream_reauth
@@ -151,11 +161,12 @@ Then check that it is registered:
 - HTTP/1.1 upgrades are closed through the hijacked connection. HTTP/2 and
   HTTP/3 WebSockets (extended CONNECT, RFC 8441/9220) are not hijacked;
   `reverse_proxy` reads their client side from the request body, so the
-  handler closes that body instead. Caddy's HTTP/3 server always advertises
-  extended CONNECT.
-- Only WebSockets are watched. Other long-lived responses (SSE, long
-  polling) end on their own and are re-checked by forward_auth on the next
-  request.
+  handler closes that body instead. Caddy v2.11.7 disables HTTP/2 extended
+  CONNECT by default—set `GODEBUG=http2xconnect=1` on the Caddy process to
+  enable it; Caddy's HTTP/3 server advertises extended CONNECT without that
+  setting.
+- The handler watches only WebSockets. Other long-lived responses (SSE, long
+  polling) end on their own; forward_auth checks again on the next request.
 - The auth endpoint must tolerate being polled once per interval per open
   stream. Keep `interval` sensible for the number of streams you expect.
 
